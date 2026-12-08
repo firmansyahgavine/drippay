@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DripPay — subscriptions that settle by the second</title>
+<style>
+  :root { --bg:#0b0f14; --card:#131a22; --line:#243040; --txt:#e8eef4; --dim:#93a5b5; --acc:#3ecf8e; --warn:#ffb454; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--txt); }
+  .wrap { max-width:860px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:28px; margin:8px 0 4px; } h2 { font-size:17px; margin:0 0 12px; }
+  .tag { color:var(--dim); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:16px; }
+  label { display:block; font-size:13px; color:var(--dim); margin:10px 0 4px; }
+  input, select { width:100%; padding:10px; border-radius:8px; border:1px solid var(--line); background:#0d1319; color:var(--txt); font-size:14px; }
+  button { background:var(--acc); color:#06281a; border:0; border-radius:8px; padding:10px 16px; font-weight:600; cursor:pointer; margin-top:12px; }
+  button.secondary { background:#22303f; color:var(--txt); }
+  button.danger { background:#3f2a22; color:var(--warn); }
+  button:disabled { opacity:.45; cursor:default; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; } .row > div { flex:1; min-width:180px; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12.5px; word-break:break-all; }
+  .big { font-size:24px; font-weight:700; color:var(--acc); font-variant-numeric:tabular-nums; }
+  .dim { color:var(--dim); font-size:13px; }
+  #status { min-height:20px; font-size:14px; margin:10px 0; }
+  .stream { border-top:1px solid var(--line); padding:14px 0; }
+  .stream:first-of-type { border-top:0; }
+  a { color:var(--acc); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>💧 DripPay</h1>
+  <p class="tag">Subscriptions that settle <b>by the second</b>, in tUSD8 on QDay Aevum Testnet.
+  Deposit once — the merchant earns every second — cancel anytime and keep what's unspent.</p>
+
+  <div class="card">
+    <div class="row" style="align-items:end">
+      <div>
+        <div class="dim">Wallet</div>
+        <div id="wallet" class="mono">not connected</div>
+        <div class="dim" id="balance"></div>
+      </div>
+      <div style="flex:0"><button id="connect">Connect wallet</button></div>
+    </div>
+    <div id="status"></div>
+    <div class="dim">Contract: <span class="mono" id="contractAddr"></span> ·
+      <a id="explorerLink" target="_blank" rel="noopener">view on explorer</a></div>
+  </div>
+
+  <div class="card">
+    <h2>Open a stream</h2>
+    <label>Merchant address (who gets paid)</label>
+    <input id="fMerchant" placeholder="0x…">
+    <div class="row">
+      <div>
+        <label>Rate</label>
+        <select id="fRatePreset">
+          <option value="10000">Demo drip — 0.01 tUSD8 / second</option>
+          <option value="11574">≈ 1 tUSD8 / day</option>
+          <option value="115740" selected>≈ 10 tUSD8 / day</option>
+          <option value="347222">≈ 30 tUSD8 / day</option>
+          <option value="custom">Custom (base units / second)…</option>
+        </select>
+      </div>
+      <div>
+        <label>Custom rate (only if “Custom”)</label>
+        <input id="fRateCustom" placeholder="e.g. 5000" disabled>
+      </div>
+      <div>
+        <label>Deposit (tUSD8)</label>
+        <input id="fDeposit" type="number" min="0" step="0.01" value="60">
+      </div>
+    </div>
+    <label>What is it for? (memo)</label>
+    <input id="fMemo" placeholder="e.g. Data API — pro plan">
+    <button id="create">Deposit &amp; start streaming</button>
+    <div class="dim">You approve tUSD8 once, the deposit moves into the contract, and the
+      merchant starts earning immediately. You can cancel at any second; only the
+      seconds already used are paid.</div>
+  </div>
+
+  <div class="card">
+    <h2>My streams</h2>
+    <div id="streams"><div class="dim">Connect a wallet to load streams.</div></div>
+    <button class="secondary" id="refresh">Refresh</button>
+  </div>
+
+  <p class="dim">Testnet only — tUSD8 has no monetary value. DripPay has no owner, no
+  admin keys and no fee: a stream's deposit can only ever go to its own merchant
+  (the accrued part) or back to its own subscriber (the rest).</p>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+<script>
+// ------------------------------------------------------------------ config
+// Fill DRIPPAY_ADDRESS after deploying (script/Deploy.s.sol). On a local
+// fork demo, paste the fork deployment address here instead.
+const DRIPPAY_ADDRESS = "PASTE_DEPLOYED_ADDRESS";
+const TUSD8 = "0x456569838f1d43009A91ebA4263147Afd7233483";
+const CHAIN = {
+  chainId: "0xABE5", // 44005
+  chainName: "QDay Aevum",
+  rpcUrls: ["https://rpc-test.qday.info"],
+  blockExplorerUrls: ["https://explorer-test.qday.info"],
+  nativeCurrency: { name: "tQDAY", symbol: "tQDAY", decimals: 18 }
+};
+const ERC20_ABI = [
+  "function balanceOf(address) view returns (uint256)",
+  "function approve(address,uint256) returns (bool)",
+  "function allowance(address,address) view returns (uint256)"
+];
+const DRIP_ABI = [
+  "function createStream(address,uint256,uint256,string) returns (uint256)",
+  "function topUp(uint256,uint256)",
+  "function withdraw(uint256)",
+  "function cancel(uint256)",
+  "function streamCount() view returns (uint256)",
+  "function getStream(uint256) view returns (tuple(address subscriber,address merchant,uint256 ratePerSecond,uint256 deposit,uint256 withdrawn,uint256 settledAccrued,uint64 startedAt,uint64 closedAt,bool closed,string memo))",
+  "function accruedOf(uint256) view returns (uint256)",
+  "function withdrawableOf(uint256) view returns (uint256)",
+  "function refundableOf(uint256) view returns (uint256)"
+];
+// ------------------------------------------------------------------ helpers
+const $ = id => document.getElementById(id);
+const fmt = base => (Number(base) / 1e6).toFixed(6).replace(/0+$/, "").replace(/\.$/, ".0");
+let provider, signer, account, drip, token;
+
+function say(msg, isError) {
+  const el = $("status");
+  el.textContent = msg;
+  el.style.color = isError ? "#ff8a7a" : "#3ecf8e";
+}
+function humanError(e) {
+  if (!e) return "Something went wrong.";
+  if (e.code === "ACTION_REJECTED" || /user rejected/i.test(e.message || "")) return "You rejected the transaction in your wallet — nothing was sent.";
+  if (/insufficient funds/i.test(e.message || "")) return "Not enough tQDAY for gas or tUSD8 for the deposit. Claim test tokens from the faucet first.";
+  return (e.shortMessage || e.message || "Transaction failed.").slice(0, 220);
+}
+async function ensureChain() {
+  const current = await window.ethereum.request({ method: "eth_chainId" });
+  if (current === CHAIN.chainId) return;
+  try {
+    await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: CHAIN.chainId }] });
+  } catch (e) {
+    if (e.code === 4902) await window.ethereum.request({ method: "wallet_addEthereumChain", params: [CHAIN] });
+    else throw e;
+  }
+}
+// ------------------------------------------------------------------ actions
+$("connect").onclick = async () => {
+  try {
+    if (!window.ethereum) return say("No wallet found. Install MetaMask, then reload this page.", true);
+    await ensureChain();
+    provider = new ethers.BrowserProvider(window.ethereum);
+    signer = await provider.getSigner();
+    account = await signer.getAddress();
+    token = new ethers.Contract(TUSD8, ERC20_ABI, signer);
+    drip = new ethers.Contract(DRIPPAY_ADDRESS, DRIP_ABI, signer);
+    $("wallet").textContent = account;
+    await refreshAll();
+    say("Connected. Your streams are below.");
+  } catch (e) { say(humanError(e), true); }
+};
+
+$("fRatePreset").onchange = () => { $("fRateCustom").disabled = $("fRatePreset").value !== "custom"; };
+
+$("create").onclick = async () => {
+  try {
+    if (!signer) return say("Connect your wallet first.", true);
+    const merchant = $("fMerchant").value.trim();
+    if (!ethers.isAddress(merchant)) return say("That merchant address doesn't look right — check it and try again.", true);
+    const rate = $("fRatePreset").value === "custom" ? BigInt($("fRateCustom").value || "0") : BigInt($("fRatePreset").value);
+    const deposit = ethers.parseUnits($("fDeposit").value || "0", 6);
+    if (rate <= 0n || deposit <= 0n) return say("Rate and deposit must both be above zero.", true);
+    if (deposit < rate * 60n) return say("Deposit is too small: it must fund at least 60 seconds at that rate.", true);
+    say("Approving tUSD8…");
+    const allowance = await token.allowance(account, DRIPPAY_ADDRESS);
+    if (allowance < deposit) { const tx = await token.approve(DRIPPAY_ADDRESS, deposit); await tx.wait(); }
+    say("Opening your stream…");
+    const tx = await drip.createStream(merchant, rate, deposit, $("fMemo").value.trim());
+    await tx.wait();
+    say("Stream is live — the merchant is already earning. 🎉");
+    await refreshAll();
+  } catch (e) { say(humanError(e), true); }
+};
+
+async function act(id, fn, busyText) {
+  try { say(busyText); const tx = await fn(); await tx.wait(); say("Done — balances updated."); await refreshAll(); }
+  catch (e) { say(humanError(e), true); }
+}
+
+// ------------------------------------------------------------------ render
+async function refreshAll() {
+  if (!signer) return;
+  const bal = await token.balanceOf(account);
+  $("balance").textContent = "Balance: " + fmt(bal) + " tUSD8";
+  await renderStreams();
+}
+
+async function renderStreams() {
+  const box = $("streams");
+  const n = Number(await drip.streamCount());
+  const mine = [];
+  for (let i = 0; i < n; i++) {
+    const s = await drip.getStream(i);
+    if (s.subscriber.toLowerCase() === account.toLowerCase() || s.merchant.toLowerCase() === account.toLowerCase())
+      mine.push({ id: i, s });
+  }
+  if (!mine.length) { box.innerHTML = '<div class="dim">No streams for this wallet yet — open one above.</div>'; return; }
+  box.innerHTML = "";
+  for (const { id, s } of mine) {
+    const div = document.createElement("div");
+    div.className = "stream";
+    const role = s.subscriber.toLowerCase() === account.toLowerCase() ? "You pay" : "You earn";
+    div.innerHTML = `
+      <div><b>Stream #${id}</b> · ${role} · <span class="dim">${s.memo || ""}</span>
+        ${s.closed ? '· <b style="color:var(--warn)">closed</b>' : ""}</div>
+      <div class="dim mono">subscriber ${s.subscriber}<br>merchant&nbsp;&nbsp; ${s.merchant}</div>
+      <div class="row" style="margin-top:8px">
+        <div><div class="dim">Accrued (earned)</div><div class="big" data-accrued="${id}">…</div></div>
+        <div><div class="dim">Withdrawable</div><div data-wd="${id}">…</div></div>
+        <div><div class="dim">Refundable on cancel</div><div data-rf="${id}">…</div></div>
+        <div><div class="dim">Deposit</div><div>${fmt(s.deposit)} tUSD8 @ ${fmt(s.ratePerSecond)}/s</div></div>
+      </div>
+      <div data-actions="${id}"></div>`;
+    box.appendChild(div);
+    const actions = div.querySelector(`[data-actions="${id}"]`);
+    if (!s.closed) {
+      if (s.merchant.toLowerCase() === account.toLowerCase()) {
+        const b = document.createElement("button");
+        b.textContent = "Withdraw what I've earned";
+        b.onclick = () => act(id, () => drip.withdraw(id), "Withdrawing your accrued tUSD8…");
+        actions.appendChild(b);
+      }
+      if (s.subscriber.toLowerCase() === account.toLowerCase()) {
+        const t = document.createElement("button");
+        t.className = "secondary"; t.textContent = "Top up 10 tUSD8";
+        t.onclick = () => act(id, () => drip.topUp(id, ethers.parseUnits("10", 6)), "Topping up…");
+        const c = document.createElement("button");
+        c.className = "danger"; c.textContent = "Cancel & settle now";
+        c.onclick = () => { if (confirm("Cancel this stream? The merchant keeps what has accrued; everything else comes straight back to you.")) act(id, () => drip.cancel(id), "Settling the stream…"); };
+        actions.append(t, c);
+      }
+    }
+    tickers.push({ id, s });
+  }
+  tick();
+}
+
+// Live per-second accrual ticker (display only; the contract is the source
+// of truth and every action re-reads it on-chain).
+let tickers = [];
+function tick() {
+  const now = Math.floor(Date.now() / 1000);
+  for (const { id, s } of tickers) {
+    const el = document.querySelector(`[data-accrued="${id}"]`);
+    if (!el) continue;
+    let accrued;
+    if (s.closed) accrued = s.settledAccrued;
+    else {
+      accrued = BigInt(Math.min(Number(s.deposit), (now - Number(s.startedAt)) * Number(s.ratePerSecond)));
+      if (accrued > s.deposit) accrued = s.deposit;
+    }
+    el.textContent = fmt(accrued) + " tUSD8";
+    const wd = document.querySelector(`[data-wd="${id}"]`);
+    if (wd) wd.textContent = fmt(accrued - s.withdrawn) + " tUSD8";
+    const rf = document.querySelector(`[data-rf="${id}"]`);
+    if (rf) rf.textContent = fmt(s.deposit - accrued) + " tUSD8";
+  }
+}
+setInterval(tick, 1000);
+$("refresh").onclick = refreshAll;
+
+$("contractAddr").textContent = DRIPPAY_ADDRESS;
+$("explorerLink").href = CHAIN.blockExplorerUrls[0] + "/address/" + DRIPPAY_ADDRESS;
+</script>
+</body>
+</html>
